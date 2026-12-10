@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit, Timer } from 'claude-code'
 
-import type { Meter, SessionFigures, Usage } from '../types'
+import type { Cache, Meter, SessionFigures, Usage } from '../types'
 
 const usage = atom({ plugin: 'usage-bars', key: 'usage' } as const, null)
 
@@ -11,10 +11,25 @@ const sessionFigures = atom({ plugin: 'usage-bars', key: 'session' } as const, {
 
 const isHidden = atom({ plugin: 'usage-bars', key: 'isHidden' } as const, false)
 
+// When the prompt cache runs out: an hour after the last answer, as each request
+// that reads the cache restarts its timer. Null before the first answer.
+const cache = atom(
+  { plugin: 'usage-bars', key: 'cache' } as const,
+  {
+    expiresAt: null,
+    secondsLeft: null,
+  } as Cache,
+)
+
 // The limits are the account's, not the session's: the last reading is kept in
 // the store so a new session draws it before its own first response arrives.
 const STORE_KEY = 'lastLimits'
 const REFRESH_MS = 60_000
+
+// Claude Code on a subscription writes its prompt cache with the 1-hour lifetime.
+const CACHE_TTL_MS = 60 * 60 * 1000
+const CACHE_WARN_S = 20 * 60
+const CACHE_ALERT_S = 10 * 60
 
 const BAR_WIDTH = 14
 const BAR_HEIGHT = 6
@@ -27,6 +42,7 @@ const CONTEXT = '#4fb3a9'
 const SESSION = '#8b8cf8'
 const WEEKLY = '#5fa8d3'
 const MONEY = '#4caf6e'
+const CACHE = '#c98bd3'
 // The cost's icon, drawn at the height of the text beside it.
 const COST_ICON = 14
 const MONEY_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><circle cx="12" cy="12" r="10" fill="none" stroke="${MONEY}" stroke-width="2"/><text x="12" y="16.5" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="13" font-weight="600" fill="${MONEY}">$</text></svg>`
@@ -99,6 +115,27 @@ function colorFor(percent: number | undefined, accent: string): string {
   return accent
 }
 
+// The cache's accent, then amber and red as its time runs out.
+function cacheColor(secondsLeft: number | null): string {
+  if (secondsLeft === null) return MUTED
+  if (secondsLeft <= CACHE_ALERT_S) return ALERT
+  if (secondsLeft <= CACHE_WARN_S) return WARN
+  return CACHE
+}
+
+const pad = (n: number) => String(n).padStart(2, '0')
+
+// Counts down once a second; writes only when the shown second changes.
+async function tickCache($: EngineInterface) {
+  const { expiresAt, secondsLeft } = await read($, cache)
+  if (expiresAt === null) return
+
+  const left = Math.max(0, Math.floor((expiresAt - (await $.clock.now())) / 1000))
+  if (left !== secondsLeft) {
+    await update($, cache, c => ({ ...c, secondsLeft: left }))
+  }
+}
+
 function resetIn(resetsAt: string | undefined, now: number): string {
   if (!resetsAt) return ''
   const minutes = Math.max(0, Math.round((Date.parse(resetsAt) - now) / 60000))
@@ -135,6 +172,7 @@ async function refresh($: EngineInterface) {
 
 export const register: Register = on => {
   let timer: Timer | undefined
+  let cacheTimer: Timer | undefined
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
@@ -142,10 +180,12 @@ export const register: Register = on => {
 
     timer?.cancel()
     timer = $.clock.every(REFRESH_MS, () => void refresh($).catch(() => {}))
+    cacheTimer?.cancel()
+    cacheTimer = $.clock.every(1000, () => void tickCache($).catch(() => {}))
 
     await $.command.register({
       name: 'usage_bars',
-      description: 'Show or hide the context, session and weekly bars',
+      description: 'Show or hide the context, session, weekly and cache bars',
     })
 
     return result
@@ -156,6 +196,22 @@ export const register: Register = on => {
     await update($, isHidden, () => hidden)
 
     return { text: hidden ? 'Usage bars hidden.' : 'Usage bars shown.' }
+  })
+
+  // The main thread's answer just read and rewrote the cache: its hour starts again.
+  // A subagent's requests carry their own prefix, so they leave this timer alone.
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+
+    if (e.agentId === undefined) {
+      const now = await $.clock.now()
+      await update($, cache, () => ({
+        expiresAt: now + CACHE_TTL_MS,
+        secondsLeft: CACHE_TTL_MS / 1000,
+      }))
+    }
+
+    return result
   })
 
   on('session.measure', async ($, e, next) => {
@@ -181,6 +237,7 @@ export const register: Register = on => {
     // Before any reading lands the band still draws, with empty meters.
     const figures = (await read($, usage)) ?? EMPTY
     const own = await read($, sessionFigures)
+    const { secondsLeft } = await read($, cache)
     const elements = $.ui.resolve(e)
     const { Box, Text } = elements
     const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
@@ -239,6 +296,46 @@ export const register: Register = on => {
       )
     }
 
+    // The cache's time left as a bar that drains over its hour, and mm:ss. While a
+    // turn runs the cache is in use, so the bar stays full.
+    const cacheMeter = () => {
+      const isWarm = e.props.isWorking && secondsLeft !== null
+      const color = isWarm ? CACHE : cacheColor(secondsLeft)
+      const percent = isWarm
+        ? 100
+        : secondsLeft === null
+          ? undefined
+          : (secondsLeft * 1000 * 100) / CACHE_TTL_MS
+      const text = isWarm
+        ? 'warm'
+        : secondsLeft === null
+          ? '—'
+          : secondsLeft === 0
+            ? 'cold'
+            : `${pad(Math.floor(secondsLeft / 60))}:${pad(secondsLeft % 60)}`
+
+      return (
+        <Box
+          key="Cache"
+          flexGrow={1}
+          flexShrink={0}
+          flexDirection="row"
+          flexWrap="nowrap"
+          alignItems="center"
+        >
+          <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="sm">
+            <Text bold color={color}>
+              Cache
+            </Text>
+            {track({ percent }, color)}
+            <Text bold color={color === CACHE ? undefined : color}>
+              {text}
+            </Text>
+          </Box>
+        </Box>
+      )
+    }
+
     // A dim bar between sections, as session-band separates its figures. Each
     // section is as wide as its contents (flexShrink 0), so none runs under a bar.
     const divider = (key: string) => (
@@ -262,6 +359,8 @@ export const register: Register = on => {
         {meter('Session', figures.session, SESSION)}
         {divider('d2')}
         {meter('Week', figures.weekly, WEEKLY)}
+        {tier <= 1 ? divider('d4') : null}
+        {tier <= 1 ? cacheMeter() : null}
         {tier <= 1 && own.cost !== undefined ? divider('d3') : null}
         {tier <= 1 && own.cost !== undefined ? (
           <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="xs" flexShrink={0}>

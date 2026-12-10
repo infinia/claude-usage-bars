@@ -95,3 +95,39 @@ test('a narrow band drops the labels, and /usage_bars hides it', async ($, on) =
   expect((await ui.find({ type: 'Text', text: /engine/ }))?.text).toBe('engine')
   await ui.unmount()
 })
+
+test('an answer starts the cache countdown, and a running turn shows it warm', async ($, on) => {
+  const now = Date.parse('2026-10-22T00:00:00Z')
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1 }, rateLimits: [] } }))
+  on('clock.now', () => ({ value: now }))
+  on('clock.every', () => ({ value: undefined }))
+  on('store.get', () => ({ value: undefined }))
+  on('store.set', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'usage_bars' } }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  let ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  expect((await ui.find({ type: 'Text', text: /^Cache$/ }))?.text).toBe('Cache')
+  await ui.unmount()
+
+  await $.turn.complete({
+    turnId: 't1',
+    reason: 'answer',
+    answer: 'done',
+    durationMs: 1,
+    isAborted: false,
+  })
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  expect((await ui.find({ type: 'Text', text: /^60:00$/ }))?.text).toBe('60:00')
+  await ui.unmount()
+
+  ui = await $.ui.mount({
+    ...BAND,
+    props: { ...BAND.props, isWorking: true },
+    surface: 'desktop',
+  } as never)
+  expect((await ui.find({ type: 'Text', text: /^warm$/ }))?.text).toBe('warm')
+  await ui.unmount()
+})
