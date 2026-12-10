@@ -19,6 +19,7 @@ declare module 'claude-code' {
       isHidden: boolean
       cache: Cache
       carried: number
+      keepWarm: boolean
     }
   }
 }

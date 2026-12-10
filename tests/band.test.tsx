@@ -175,3 +175,27 @@ test('a /clear carries the cost so far into the next conversation, and colds the
   expect((await ui.find({ type: 'Text', text: /^—$/ }))?.text).toBe('—')
   await ui.unmount()
 })
+
+test('keeping the cache warm is on by default; ↻ and /usage_bars warm toggle it', async ($, on) => {
+  const store = new Map<string, unknown>()
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'one' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1 }, rateLimits: [] } }))
+  on('clock.now', () => ({ value: Date.parse('2026-10-22T00:00:00Z') }))
+  on('clock.every', () => ({ value: undefined }))
+  on('store.get', (_, e) => ({ value: store.get(e.key) }))
+  on('store.set', (_, e) => (store.set(e.key, e.value), { value: undefined }))
+  on('store.delete', (_, e) => (store.delete(e.key), { value: undefined }))
+  on('command.register', () => ({ value: { command: 'usage_bars' } }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  // On by default: the first press turns it off.
+  await ui.press({ key: 'keepWarm' })
+  expect(store.get('keepWarm')).toBe(false)
+
+  const turnedOn = await $.command.run({ command: 'usage_bars', args: 'warm' } as never)
+  expect(store.get('keepWarm')).toBe(true)
+  expect(JSON.stringify(turnedOn)).toContain('Keeping the cache warm.')
+  await ui.unmount()
+})

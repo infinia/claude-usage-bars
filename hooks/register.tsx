@@ -11,6 +11,10 @@ const sessionFigures = atom({ plugin: 'usage-bars', key: 'session' } as const, {
 
 const isHidden = atom({ plugin: 'usage-bars', key: 'isHidden' } as const, false)
 
+// Keep warm: re-send the conversation shortly before the cache expires, so the
+// read restarts its hour. On unless turned off; the choice is kept in the store.
+const keepWarm = atom({ plugin: 'usage-bars', key: 'keepWarm' } as const, true)
+
 // What the conversations this window cleared had cost, added to the shown cost.
 const carried = atom({ plugin: 'usage-bars', key: 'carried' } as const, 0)
 
@@ -42,6 +46,16 @@ const CARRIED_KEEP = 50
 const CACHE_TTL_MS = 60 * 60 * 1000
 const CACHE_WARN_S = 20 * 60
 const CACHE_ALERT_S = 10 * 60
+
+const KEEP_WARM_KEY = 'keepWarm'
+// Pinged this long before expiry; a failed ping is tried again a minute later.
+const PING_BEFORE_S = 5 * 60
+const PING_RETRY_MS = 60_000
+// Past this long without a real answer the pings stop, so a forgotten window
+// doesn't spend all night: the next answer starts them again.
+const KEEP_WARM_MAX_IDLE_MS = 8 * 60 * 60 * 1000
+const PING_PROMPT =
+  'Automated cache keep-alive from the usage-bars mod, not from the person. Reply with only: ok'
 
 const BAR_WIDTH = 14
 const BAR_HEIGHT = 6
@@ -215,10 +229,62 @@ async function refresh($: EngineInterface) {
   await update($, usage, previous => ({ ...(previous ?? (isUsage(saved) ? saved : EMPTY)) }))
 }
 
+// A main-thread turn is running: its own requests keep the cache warm.
+let isBusy = false
+let isPinging = false
+let lastPingTry = 0
+let lastAnswerAt = 0
+
+async function restartCacheHour($: EngineInterface, from: number) {
+  await update($, cache, () => ({
+    expiresAt: from + CACHE_TTL_MS,
+    secondsLeft: CACHE_TTL_MS / 1000,
+  }))
+}
+
+// Once a second: count down, and with keep warm on, ping when five minutes are left.
+async function tick($: EngineInterface) {
+  await tickCache($)
+
+  const { secondsLeft } = await read($, cache)
+  const now = await $.clock.now()
+  if (
+    !(await read($, keepWarm)) ||
+    isBusy ||
+    isPinging ||
+    secondsLeft === null ||
+    secondsLeft === 0 ||
+    secondsLeft > PING_BEFORE_S ||
+    now - lastPingTry < PING_RETRY_MS ||
+    now - lastAnswerAt > KEEP_WARM_MAX_IDLE_MS
+  ) {
+    return
+  }
+
+  isPinging = true
+  lastPingTry = now
+  try {
+    // The fork re-sends the conversation as the main thread last sent it: a cache
+    // read, which restarts the entry's hour, plus a one-word reply.
+    const reply = await $.model.fork({ prompt: PING_PROMPT })
+    if (reply.isAnswered || reply.reason === 'empty-reply') {
+      await restartCacheHour($, now)
+    } else if (reply.reason === 'nothing-to-fork') {
+      await update($, cache, () => ({ expiresAt: null, secondsLeft: null }))
+    }
+  } finally {
+    isPinging = false
+  }
+}
+
+async function setKeepWarm($: EngineInterface, isOn: boolean) {
+  await update($, keepWarm, () => isOn)
+  await $.store.set(KEEP_WARM_KEY, isOn)
+}
+
 export const register: Register = on => {
   let timer: Timer | undefined
   let cacheTimer: Timer | undefined
-
   on('session.start', async ($, e, next) => {
     const result = await next(e)
     await refresh($).catch(() => update($, usage, previous => previous ?? EMPTY))
@@ -226,17 +292,27 @@ export const register: Register = on => {
     timer?.cancel()
     timer = $.clock.every(REFRESH_MS, () => void refresh($).catch(() => {}))
     cacheTimer?.cancel()
-    cacheTimer = $.clock.every(1000, () => void tickCache($).catch(() => {}))
+    cacheTimer = $.clock.every(1000, () => void tick($).catch(() => {}))
+    lastAnswerAt = await $.clock.now()
+    const savedKeepWarm = (await $.store.get(KEEP_WARM_KEY)) !== false
+    await update($, keepWarm, () => savedKeepWarm)
 
     await $.command.register({
       name: 'usage_bars',
-      description: 'Show or hide the context, session, weekly and cache bars',
+      description: 'Show or hide the usage bars; `warm` turns keeping the cache warm on or off',
     })
 
     return result
   })
 
-  on('command.run', { command: 'usage_bars' }, async $ => {
+  on('command.run', { command: 'usage_bars' }, async ($, e) => {
+    if (e.args.trim() === 'warm') {
+      const isOn = !(await read($, keepWarm))
+      await setKeepWarm($, isOn)
+
+      return { text: isOn ? 'Keeping the cache warm.' : 'No longer keeping the cache warm.' }
+    }
+
     const hidden = !(await read($, isHidden))
     await update($, isHidden, () => hidden)
 
@@ -245,15 +321,19 @@ export const register: Register = on => {
 
   // The main thread's answer just read and rewrote the cache: its hour starts again.
   // A subagent's requests carry their own prefix, so they leave this timer alone.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined && !isPinging) isBusy = true
+    return next(e)
+  })
+
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
 
-    if (e.agentId === undefined) {
+    if (e.agentId === undefined && !isPinging) {
       const now = await $.clock.now()
-      await update($, cache, () => ({
-        expiresAt: now + CACHE_TTL_MS,
-        secondsLeft: CACHE_TTL_MS / 1000,
-      }))
+      await restartCacheHour($, now)
+      isBusy = false
+      lastAnswerAt = now
     }
 
     return result
@@ -304,8 +384,9 @@ export const register: Register = on => {
     const cost =
       own.cost === undefined && carriedUsd === 0 ? undefined : (own.cost ?? 0) + carriedUsd
     const { secondsLeft } = await read($, cache)
+    const isKeepingWarm = await read($, keepWarm)
     const elements = $.ui.resolve(e)
-    const { Box, Text } = elements
+    const { Box, Button, Text } = elements
     const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
     const now = await $.clock.now()
     const tier = tierFor(e.props.bodyColumns)
@@ -397,6 +478,14 @@ export const register: Register = on => {
             <Text bold color={color === CACHE ? undefined : color}>
               {text}
             </Text>
+            <Button
+              key="keepWarm"
+              plain
+              dimColor={!isKeepingWarm}
+              onPress={() => void setKeepWarm($, !isKeepingWarm)}
+            >
+              {isKeepingWarm ? <Text color={CACHE}>↻</Text> : '↻'}
+            </Button>
           </Box>
         </Box>
       )
@@ -420,13 +509,13 @@ export const register: Register = on => {
         overflow="hidden"
         paddingX={1}
       >
+        {tier <= 1 ? cacheMeter() : null}
+        {tier <= 1 ? divider('d4') : null}
         {meter('Context', { percent: own.context }, CONTEXT)}
         {divider('d1')}
         {meter('Session', figures.session, SESSION)}
         {divider('d2')}
         {meter('Week', figures.weekly, WEEKLY)}
-        {tier <= 1 ? divider('d4') : null}
-        {tier <= 1 ? cacheMeter() : null}
         {tier <= 1 && cost !== undefined ? divider('d3') : null}
         {tier <= 1 && cost !== undefined ? (
           <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="xs" flexShrink={0}>
