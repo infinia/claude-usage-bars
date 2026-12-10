@@ -131,3 +131,47 @@ test('an answer starts the cache countdown, and a running turn shows it warm', a
   expect((await ui.find({ type: 'Text', text: /^warm$/ }))?.text).toBe('warm')
   await ui.unmount()
 })
+
+test('a /clear carries the cost so far into the next conversation, and colds the cache', async ($, on) => {
+  const store = new Map<string, unknown>()
+  let id = 'first'
+  let usd = 1.234
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: id }))
+  on('session.usage', () => ({
+    value: { startedAt: 0, context: { window: 1 }, rateLimits: [], cost: { usd } },
+  }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('clock.now', () => ({ value: Date.parse('2026-10-22T00:00:00Z') }))
+  on('clock.every', () => ({ value: undefined }))
+  on('store.get', (_, e) => ({ value: store.get(e.key) }))
+  on('store.set', (_, e) => (store.set(e.key, e.value), { value: undefined }))
+  on('store.delete', (_, e) => (store.delete(e.key), { value: undefined }))
+  on('command.register', () => ({ value: { command: 'usage_bars' } }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.turn.complete({
+    turnId: 't1',
+    reason: 'answer',
+    answer: 'a',
+    durationMs: 1,
+    isAborted: false,
+  })
+  await $.session.end({ reason: 'clear', sessionId: 'first' } as never)
+
+  // The next conversation: a new id, its own cost from 0.
+  id = 'second'
+  usd = 0.5
+  await $.session.measure({
+    context: { window: 1 },
+    rateLimits: [],
+    cost: { usd },
+    changed: ['cost'],
+  })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  expect((await ui.find({ type: 'Text', text: /^\$\d/ }))?.text).toBe('$1.73')
+  expect((await ui.find({ type: 'Text', text: /^—$/ }))?.text).toBe('—')
+  await ui.unmount()
+})

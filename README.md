@@ -10,7 +10,7 @@ Context ▬▬▬▬── 31%  |  Session ▬───── 8% 2h  |  Week ▬
 - **Session**: the 5-hour limit, with the time until it resets
 - **Week**: the 7-day limit, with the time until it resets
 - **Cache**: time left on the prompt cache, counting down from an hour after each answer (shows `warm` while Claude is working, `cold` once it has expired)
-- **Cost**: this session's cost so far
+- **Cost**: this window's running total, which carries over when you `/clear`
 
 Bars turn amber at 70% and red at 90%. The labels shorten to initials when the window is narrow. Limit readings refresh every minute and are cached between sessions, so the band shows straight away. It is designed for the Claude desktop app and also works in the terminal.
 

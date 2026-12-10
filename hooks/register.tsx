@@ -11,6 +11,9 @@ const sessionFigures = atom({ plugin: 'usage-bars', key: 'session' } as const, {
 
 const isHidden = atom({ plugin: 'usage-bars', key: 'isHidden' } as const, false)
 
+// What the conversations this window cleared had cost, added to the shown cost.
+const carried = atom({ plugin: 'usage-bars', key: 'carried' } as const, 0)
+
 // When the prompt cache runs out: an hour after the last answer, as each request
 // that reads the cache restarts its timer. Null before the first answer.
 const cache = atom(
@@ -25,6 +28,15 @@ const cache = atom(
 // the store so a new session draws it before its own first response arrives.
 const STORE_KEY = 'lastLimits'
 const REFRESH_MS = 60_000
+
+// A /clear goes on under a new session id with its cost back at 0. The cost so far
+// waits under PENDING_KEY until the next session claims it, then lives in CARRIED_KEY
+// under that session's id, so a resume of it shows the same total.
+const PENDING_KEY = 'pendingCarry'
+const CARRIED_KEY = 'carriedCost'
+// A carry left longer than this belongs to no session: never claimed by a stranger.
+const CLAIM_MS = 2 * 60 * 1000
+const CARRIED_KEEP = 50
 
 // Claude Code on a subscription writes its prompt cache with the 1-hour lifetime.
 const CACHE_TTL_MS = 60 * 60 * 1000
@@ -62,7 +74,7 @@ const tierFor = (columns: number) => {
 
 // The desktop draws an SVG only at a fixed pixel width (neither an empty Box nor
 // a widthless SVG stretches to fill), so the bar is one pill sized per tier.
-const PILL_WIDTHS = [80, 56] as const
+const PILL_WIDTHS = [56, 40] as const
 
 // A rounded track with its filled part, rounded at both ends.
 function pill(percent: number | undefined, color: string, width: number): string {
@@ -145,6 +157,37 @@ function resetIn(resetsAt: string | undefined, now: number): string {
   return `${Math.round(hours / 24)}d`
 }
 
+type Pending = { usd: number; savedAt: number }
+
+function isPending(value: unknown): value is Pending {
+  return typeof value === 'object' && value !== null && 'usd' in value && 'savedAt' in value
+}
+
+async function carriedMap($: EngineInterface): Promise<Record<string, number>> {
+  const map = await $.store.get(CARRIED_KEY)
+  return typeof map === 'object' && map !== null ? (map as Record<string, number>) : {}
+}
+
+// This session's carried cost: its own saved entry, or a fresh /clear's carry it claims.
+async function claimCarry($: EngineInterface) {
+  const id = await $.session.id()
+  const map = await carriedMap($)
+
+  if (map[id] === undefined) {
+    const pending = await $.store.get(PENDING_KEY)
+    if (isPending(pending) && (await $.clock.now()) - pending.savedAt < CLAIM_MS) {
+      const ids = [...Object.keys(map), id].slice(-CARRIED_KEEP)
+      const next = Object.fromEntries(ids.map(k => [k, k === id ? pending.usd : map[k]]))
+      await $.store.set(CARRIED_KEY, next)
+      await $.store.delete(PENDING_KEY)
+      map[id] = pending.usd
+    }
+  }
+
+  const usd = map[id] ?? 0
+  if (usd !== (await read($, carried))) await update($, carried, () => usd)
+}
+
 async function save($: EngineInterface, figures: Usage) {
   await update($, usage, () => figures)
   await $.store.set(STORE_KEY, figures)
@@ -158,6 +201,8 @@ async function refresh($: EngineInterface) {
     context: reading.context.percent ?? previous.context,
     cost: reading.cost?.usd ?? previous.cost,
   }))
+
+  await claimCarry($).catch(() => {})
 
   const live = toUsage(reading.rateLimits)
 
@@ -214,11 +259,28 @@ export const register: Register = on => {
     return result
   })
 
+  // A /clear ends this conversation: its cost so far, with what it carried, waits
+  // for the next one; that one starts with a cold cache.
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      const total = (await read($, carried)) + ((await read($, sessionFigures)).cost ?? 0)
+      await $.store.set(PENDING_KEY, { usd: total, savedAt: await $.clock.now() })
+      await update($, carried, () => total)
+      await update($, sessionFigures, previous => ({ ...previous, cost: 0 }))
+      await update($, cache, () => ({ expiresAt: null, secondsLeft: null }))
+    }
+
+    return next(e)
+  })
+
   on('session.measure', async ($, e, next) => {
     await update($, sessionFigures, previous => ({
       context: e.context.percent ?? previous.context,
       cost: e.cost?.usd ?? previous.cost,
     }))
+
+    // The first reading after a /clear claims the cost it carried.
+    await claimCarry($).catch(() => {})
 
     const live = toUsage(e.rateLimits)
 
@@ -237,6 +299,10 @@ export const register: Register = on => {
     // Before any reading lands the band still draws, with empty meters.
     const figures = (await read($, usage)) ?? EMPTY
     const own = await read($, sessionFigures)
+    // This conversation's cost plus what the ones it cleared had cost.
+    const carriedUsd = await read($, carried)
+    const cost =
+      own.cost === undefined && carriedUsd === 0 ? undefined : (own.cost ?? 0) + carriedUsd
     const { secondsLeft } = await read($, cache)
     const elements = $.ui.resolve(e)
     const { Box, Text } = elements
@@ -282,7 +348,7 @@ export const register: Register = on => {
         >
           {/* The bar sits in a nested group, never beside an empty Box: so placed,
               the desktop drops it (an SVG in a nested row is what it draws). */}
-          <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="sm">
+          <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="xs">
             <Text bold color={color}>
               {tier <= 1 ? label : label[0]}
             </Text>
@@ -323,7 +389,7 @@ export const register: Register = on => {
           flexWrap="nowrap"
           alignItems="center"
         >
-          <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="sm">
+          <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="xs">
             <Text bold color={color}>
               Cache
             </Text>
@@ -350,7 +416,7 @@ export const register: Register = on => {
         flexDirection="row"
         flexWrap="nowrap"
         alignItems="center"
-        columnGap={2}
+        columnGap={1}
         overflow="hidden"
         paddingX={1}
       >
@@ -361,13 +427,13 @@ export const register: Register = on => {
         {meter('Week', figures.weekly, WEEKLY)}
         {tier <= 1 ? divider('d4') : null}
         {tier <= 1 ? cacheMeter() : null}
-        {tier <= 1 && own.cost !== undefined ? divider('d3') : null}
-        {tier <= 1 && own.cost !== undefined ? (
+        {tier <= 1 && cost !== undefined ? divider('d3') : null}
+        {tier <= 1 && cost !== undefined ? (
           <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap="xs" flexShrink={0}>
             {Svg ? (
               <Svg source={MONEY_ICON} alt="session cost" width={COST_ICON} height={COST_ICON} />
             ) : null}
-            <Text bold color={MONEY}>{`$${own.cost.toFixed(2)}`}</Text>
+            <Text bold color={MONEY}>{`$${cost.toFixed(2)}`}</Text>
           </Box>
         ) : null}
       </Box>

@@ -13,6 +13,12 @@ export type Cache = { expiresAt: number | null; secondsLeft: number | null }
 
 declare module 'claude-code' {
   interface PluginState {
-    'usage-bars': { usage: Usage | null; session: SessionFigures; isHidden: boolean; cache: Cache }
+    'usage-bars': {
+      usage: Usage | null
+      session: SessionFigures
+      isHidden: boolean
+      cache: Cache
+      carried: number
+    }
   }
 }
