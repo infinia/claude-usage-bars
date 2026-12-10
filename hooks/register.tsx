@@ -443,16 +443,11 @@ export const register: Register = on => {
       )
     }
 
-    // The cache's time left as a bar that drains over its hour, and mm:ss. While a
-    // turn runs the cache is in use, so the bar stays full.
+    // The cache's time left as mm:ss (no bar, to leave the band room), and the keep-warm
+    // toggle. While a turn runs the cache is in use, so it reads warm.
     const cacheMeter = () => {
       const isWarm = e.props.isWorking && secondsLeft !== null
       const color = isWarm ? CACHE : cacheColor(secondsLeft)
-      const percent = isWarm
-        ? 100
-        : secondsLeft === null
-          ? undefined
-          : (secondsLeft * 1000 * 100) / CACHE_TTL_MS
       const text = isWarm
         ? 'warm'
         : secondsLeft === null
@@ -474,7 +469,6 @@ export const register: Register = on => {
             <Text bold color={color}>
               Cache
             </Text>
-            {track({ percent }, color)}
             <Text bold color={color === CACHE ? undefined : color}>
               {text}
             </Text>

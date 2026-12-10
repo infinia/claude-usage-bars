@@ -3,7 +3,7 @@
 A Claude Code mod that shows your usage as one compact line above the prompt:
 
 ```
-Cache ▬▬▬▬▬─ 42:10 ↻  |  Context ▬▬▬▬── 31%  |  Session ▬───── 8% 2h  |  Week ▬▬▬─── 40% 26h  |  $ 18.09
+Cache 42:10 ↻  |  Context ▬▬▬▬── 31%  |  Session ▬───── 8% 2h  |  Week ▬▬▬─── 40% 26h  |  $ 18.09
 ```
 
 - **Cache**: time left on the prompt cache, counting down from an hour after each answer (shows `warm` while Claude is working, `cold` once it has expired)
